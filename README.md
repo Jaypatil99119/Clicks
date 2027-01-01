@@ -18,6 +18,22 @@ Windows may warn about an unsigned app. Choose **More info**, then **Run anyway*
 4. Press **Test in 5 s**, switch to your other desktop and watch.
 5. Press **Start**. **Ctrl+Shift+P** stops and starts it.
 
+## Virtual screen (no desktop switching)
+
+One-time setup:
+
+1. From the [official releases page](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases), download `VirtualDriverControl-...-x64.exe`, run it and click **Download & install**.
+2. Open **Settings > System > Display** and choose **Extend these displays**. Keep your real screen as the main display.
+
+Each session:
+
+1. Put the task in its own browser window. Press **Win+Tab**, right-click it and choose **Show this window on all desktops**.
+2. In Clicks, press **Send window (in 5 s)** and click the task window.
+3. Press **Select box on it** and click the two corners on the preview.
+4. Type the notification word, press **Test in 5 s**, then **Start**.
+
+Your view stays where it is. The mouse jumps away for about a tenth of a second, so a keystroke typed right then can reach the task window.
+
 ## Reusing a box
 
 After selecting, type a name next to **Saved box** and press **Save**. Pick a name from the list to load it. The last one used loads when the app starts.
@@ -25,7 +41,7 @@ After selecting, type a name next to **Saved box** and press **Save**. Pick a na
 ## Good to know
 
 - It clicks the same screen position every time, on the desktop where you selected the box, whatever window is there.
-- It switches desktops even if you are typing or using the mouse, then switches back.
+- For a box on your main screen, it switches desktops even if you are typing or using the mouse, then switches back.
 - After adding, removing or reordering desktops, select the box again.
 - Browser notifications must show as Windows notifications.
 - Notification detection reads Windows' local notification database.

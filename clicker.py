@@ -35,6 +35,13 @@ def init_win32():
     except OSError:
         pass
     user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, *[ctypes.c_int] * 4, wintypes.UINT]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
 
 
 def random_point(box):
@@ -89,6 +96,107 @@ def describe(target):
     return f"top-left ({x1}, {y1}), bottom-right ({x2}, {y2}), desktop {desktop + 1}"
 
 
+def on_primary(box, width, height):
+    """True if the centre of the box is on the main screen, which starts at (0, 0)."""
+    x, y = (box[0] + box[2]) // 2, (box[1] + box[3]) // 2
+    return 0 <= x < width and 0 <= y < height
+
+
+def fit(width, height, max_width, max_height):
+    """Size of a width x height picture shrunk to fit, keeping its shape."""
+    scale = min(max_width / width, max_height / height, 1)
+    return max(int(width * scale), 1), max(int(height * scale), 1)
+
+
+def to_screen(x, y, shown, screen):
+    """Map a point on the preview picture to real screen coordinates."""
+    left, top, right, bottom = screen
+    sx = left + x * (right - left) // shown[0]
+    sy = top + y * (bottom - top) // shown[1]
+    return min(max(sx, left), right - 1), min(max(sy, top), bottom - 1)
+
+
+def bgra_to_ppm(data, width, height):
+    rgb = bytearray(width * height * 3)
+    rgb[0::3], rgb[1::3], rgb[2::3] = data[2::4], data[1::4], data[0::4]
+    return b"P6 %d %d 255\n" % (width, height) + bytes(rgb)
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+def second_screen():
+    """(left, top, right, bottom) of the first screen that is not the main one, or None."""
+    found = []
+    proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC,
+                                   ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+    def visit(monitor, _dc, _rect, _data):
+        info = MONITORINFO(ctypes.sizeof(MONITORINFO))
+        user32.GetMonitorInfoW(wintypes.HANDLE(monitor), ctypes.byref(info))
+        if not info.dwFlags & 1:  # 1 marks the main screen
+            r = info.rcMonitor
+            found.append((r.left, r.top, r.right, r.bottom))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, proc_type(visit), 0)
+    return found[0] if found else None
+
+
+def capture(screen, size):
+    """Picture of one screen, shrunk to size, as PPM bytes."""
+    gdi32 = ctypes.WinDLL("gdi32")
+    handle = wintypes.HANDLE
+    user32.GetDC.restype = handle
+    user32.ReleaseDC.argtypes = [wintypes.HWND, handle]
+    gdi32.CreateCompatibleDC.restype, gdi32.CreateCompatibleDC.argtypes = handle, [handle]
+    gdi32.CreateCompatibleBitmap.restype = handle
+    gdi32.CreateCompatibleBitmap.argtypes = [handle, ctypes.c_int, ctypes.c_int]
+    gdi32.SelectObject.restype, gdi32.SelectObject.argtypes = handle, [handle, handle]
+    gdi32.SetStretchBltMode.argtypes = [handle, ctypes.c_int]
+    gdi32.StretchBlt.argtypes = [handle, *[ctypes.c_int] * 4, handle, *[ctypes.c_int] * 4, wintypes.DWORD]
+    gdi32.GetDIBits.argtypes = [handle, handle, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                                ctypes.c_void_p, wintypes.UINT]
+    gdi32.DeleteObject.argtypes = gdi32.DeleteDC.argtypes = [handle]
+
+    (left, top, right, bottom), (width, height) = screen, size
+    source = user32.GetDC(None)
+    memory = gdi32.CreateCompatibleDC(source)
+    bitmap = gdi32.CreateCompatibleBitmap(source, width, height)
+    previous = gdi32.SelectObject(memory, bitmap)
+    try:
+        gdi32.SetStretchBltMode(memory, 4)  # smooth shrinking
+        gdi32.StretchBlt(memory, 0, 0, width, height, source, left, top,
+                         right - left, bottom - top, 0x00CC0020 | 0x40000000)
+        gdi32.SelectObject(memory, previous)
+        # Negative height asks for the rows top-down.
+        header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), width, -height, 1, 32)
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        gdi32.GetDIBits(memory, bitmap, 0, height, pixels, ctypes.byref(header), 0)
+        return bgra_to_ppm(pixels.raw, width, height)
+    finally:
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(memory)
+        user32.ReleaseDC(None, source)
+
+
+def move_window(hwnd, screen):
+    """Put a window on the given screen and maximise it."""
+    user32.ShowWindow(hwnd, 9)  # restore, so it can be moved
+    user32.SetWindowPos(hwnd, None, screen[0] + 50, screen[1] + 50, 1000, 700, 0x0004)
+    user32.ShowWindow(hwnd, 3)  # maximise
+
+
 def read_value(key, name):
     import winreg
     try:
@@ -136,8 +244,39 @@ def switch_desktop(wanted):
     raise RuntimeError("Could not switch desktop, so nothing was clicked.")
 
 
+def click_off_screen(box):
+    """Click on a screen you are not looking at, then give the mouse and focus back."""
+    x, y = random_point(box)
+    if not user32.MonitorFromPoint(wintypes.POINT(x, y), 0):
+        raise RuntimeError("That box is not on any screen. Is the virtual screen on?")
+    while any(user32.GetAsyncKeyState(button) & 0x8000 for button in (1, 2)):
+        time.sleep(0.05)  # do not break a click or drag that is in progress
+    previous = user32.GetForegroundWindow()
+    cursor = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(cursor))
+    try:
+        user32.SetCursorPos(x, y)
+        # Hold the pointer there so moving the mouse cannot drag it away mid-click.
+        user32.ClipCursor(ctypes.byref(wintypes.RECT(x, y, x + 1, y + 1)))
+        time.sleep(random.uniform(0.02, 0.04))
+        user32.mouse_event(MOUSE_DOWN, 0, 0, 0, 0)
+        time.sleep(random.uniform(0.04, 0.08))
+        user32.mouse_event(MOUSE_UP, 0, 0, 0, 0)
+        time.sleep(0.03)
+    finally:
+        user32.ClipCursor(None)
+        user32.SetCursorPos(cursor.x, cursor.y)
+        if previous:
+            user32.SetForegroundWindow(previous)
+            if user32.GetForegroundWindow() != previous:
+                user32.SwitchToThisWindow(previous, True)
+    return f"Clicked at ({x}, {y}) on the second screen."
+
+
 def click_box(box, desktop):
-    """Click a random point of a screen box on the given desktop, then come back."""
+    """Click a random point of a screen box, switching desktop only if it is on the main screen."""
+    if not on_primary(box, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)):
+        return click_off_screen(box)
     home = current_desktop()
     cursor = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(cursor))
@@ -174,16 +313,27 @@ class App:
         self.running = False
         self.last_id = 0
         self.overlay = None
+        self.preview = None
+        self.sent = None
         self.events = queue.Queue()
         self.jobs = queue.Queue()
         self.db_error = ""
 
         root.title("Clicks")
-        root.geometry("460x470")
+        root.geometry("460x580")
         tk.Label(root, text="To select the box: press the button below, then go to your task.\n"
                             "When the screen dims, click its top-left and bottom-right corners.").pack(pady=8)
         tk.Button(root, text="Select box (in 5 s)", width=24,
                   command=lambda: root.after(5000, self.select)).pack(pady=(0, 8))
+
+        virtual = tk.LabelFrame(root, text="Virtual screen (no desktop switching)")
+        virtual.pack(fill="x", padx=8, pady=(0, 8))
+        tk.Button(virtual, text="Send window (in 5 s)",
+                  command=lambda: root.after(5000, self.send_window)).pack(side="left", padx=4, pady=4)
+        tk.Button(virtual, text="Select box on it",
+                  command=self.select_virtual).pack(side="left", padx=4)
+        tk.Button(virtual, text="Bring window back",
+                  command=self.bring_back).pack(side="left", padx=4)
 
         saved = tk.Frame(root)
         saved.pack(pady=(0, 8))
@@ -358,6 +508,80 @@ class App:
         canvas.bind("<Motion>", move)
         win.bind("<Escape>", lambda _: close())
         win.focus_force()
+
+    def send_window(self):
+        screen = second_screen()
+        if not screen:
+            return self.log("No second screen found. Install the driver and choose 'Extend'.")
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd or self.root.focus_displayof():
+            return self.log("Click your task window during the 5 seconds.")
+        self.sent = hwnd
+        move_window(hwnd, screen)
+        self.log("Window sent. Now press 'Select box on it'.")
+
+    def bring_back(self):
+        if not self.sent:
+            return self.log("Nothing sent yet. Use Win+Shift+Arrow on the window instead.")
+        move_window(self.sent, (0, 0))
+        self.log("Window brought back.")
+
+    def select_virtual(self):
+        if self.preview:
+            return self.preview.lift()
+        screen = second_screen()
+        if not screen:
+            return self.log("No second screen found. Install the driver and choose 'Extend'.")
+        if self.running:
+            self.toggle()
+        shown = fit(screen[2] - screen[0], screen[3] - screen[1],
+                    user32.GetSystemMetrics(0) * 8 // 10, user32.GetSystemMetrics(1) * 7 // 10)
+        self.preview = win = tk.Toplevel(self.root)
+        win.title("Virtual screen")
+        win.geometry("+40+40")
+        prompt = tk.Label(win, text="Click the TOP-LEFT corner", font=("Segoe UI", 14, "bold"))
+        prompt.pack()
+        canvas = tk.Canvas(win, width=shown[0], height=shown[1], cursor="crosshair",
+                           highlightthickness=0)
+        canvas.pack()
+        picture = canvas.create_image(0, 0, anchor="nw")
+        outline = canvas.create_rectangle(0, 0, 0, 0, outline="red", width=2, state="hidden")
+        corners = []
+
+        def close():
+            win.destroy()
+            self.preview = None
+
+        def refresh():
+            if self.preview is not win:
+                return
+            canvas.picture = tk.PhotoImage(data=capture(screen, shown), format="PPM")
+            canvas.itemconfig(picture, image=canvas.picture)
+            win.after(700, refresh)
+
+        def move(event):
+            if corners:
+                canvas.coords(outline, *corners[0], event.x, event.y)
+
+        def click(event):
+            corners.append((event.x, event.y))
+            if len(corners) == 1:
+                canvas.coords(outline, event.x, event.y, event.x, event.y)
+                canvas.itemconfig(outline, state="normal")
+                prompt.config(text="Now click the BOTTOM-RIGHT corner")
+                return
+            (ax, ay), (bx, by) = (to_screen(x, y, shown, screen) for x, y in corners)
+            close()
+            self.target = ((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)), current_desktop())
+            self.name.set("")
+            self.log(f"Box selected on second screen: {describe(self.target)}.")
+            self.log("To keep it, type a name next to 'Saved box' and press Save.")
+
+        canvas.bind("<Button-1>", click)
+        canvas.bind("<Motion>", move)
+        win.bind("<Escape>", lambda _: close())
+        win.protocol("WM_DELETE_WINDOW", close)
+        refresh()
 
     def tick(self):
         while not self.events.empty():
