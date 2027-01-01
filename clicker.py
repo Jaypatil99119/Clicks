@@ -1,4 +1,4 @@
-"""Clicks: click a random point inside a chosen box when a Windows notification arrives."""
+"""Clicks: click a random point inside a chosen screen box when a Windows notification arrives."""
 import ctypes
 import html
 import os
@@ -15,16 +15,14 @@ from pathlib import Path
 
 DB_PATH = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Windows/Notifications/wpndatabase.db"
 
-WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_HOTKEY = 0x0200, 0x0201, 0x0202, 0x0312
+WM_HOTKEY = 0x0312
 MOUSE_DOWN, MOUSE_UP = 0x0002, 0x0004
 MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0002, 0x0004, 0x4000
-GA_ROOT, SW_RESTORE, VK_MENU, KEYUP = 2, 9, 0x12, 0x0002
+VK_CONTROL, VK_LWIN, VK_LEFT, VK_RIGHT = 0x11, 0x5B, 0x25, 0x27
+EXTENDED, KEYUP = 0x0001, 0x0002
+EXPLORER = r"Software\Microsoft\Windows\CurrentVersion\Explorer"
 
 user32 = None
-
-
-class LASTINPUTINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
 
 def init_win32():
@@ -34,25 +32,6 @@ def init_win32():
     except OSError:
         pass
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    H, P = wintypes.HWND, ctypes.POINTER(wintypes.POINT)
-    signatures = {
-        "WindowFromPoint": (H, [wintypes.POINT]),
-        "GetAncestor": (H, [H, wintypes.UINT]),
-        "GetForegroundWindow": (H, []),
-        "SetForegroundWindow": (wintypes.BOOL, [H]),
-        "SwitchToThisWindow": (None, [H, wintypes.BOOL]),
-        "IsWindow": (wintypes.BOOL, [H]),
-        "IsIconic": (wintypes.BOOL, [H]),
-        "ShowWindow": (wintypes.BOOL, [H, ctypes.c_int]),
-        "ScreenToClient": (wintypes.BOOL, [H, P]),
-        "ClientToScreen": (wintypes.BOOL, [H, P]),
-        "PostMessageW": (wintypes.BOOL, [H, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
-        "GetCursorPos": (wintypes.BOOL, [P]),
-        "SetCursorPos": (wintypes.BOOL, [ctypes.c_int, ctypes.c_int]),
-    }
-    for name, (restype, argtypes) in signatures.items():
-        fn = getattr(user32, name)
-        fn.restype, fn.argtypes = restype, argtypes
 
 
 def random_point(box):
@@ -80,78 +59,77 @@ def read_notifications(path, after_id):
     return [(i, notification_text(p)) for i, p in rows]
 
 
-def idle_seconds():
-    info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
-    user32.GetLastInputInfo(ctypes.byref(info))
-    return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+def desktop_index(ids, current):
+    """Position of the current desktop in Windows' list of 16-byte desktop ids."""
+    chunks = [ids[i:i + 16] for i in range(0, len(ids), 16)]
+    return chunks.index(current)
 
 
-class Target:
-    """The chosen box, stored relative to its window so it survives the window moving."""
+def read_value(key, name):
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            return winreg.QueryValueEx(handle, name)[0]
+    except OSError:
+        return None
 
-    def __init__(self, x1, y1, x2, y2):
-        centre = wintypes.POINT((x1 + x2) // 2, (y1 + y2) // 2)
-        self.hwnd = user32.WindowFromPoint(centre)
-        if not self.hwnd:
-            raise RuntimeError("No window found under the box.")
-        self.root = user32.GetAncestor(self.hwnd, GA_ROOT)
-        a, b = wintypes.POINT(x1, y1), wintypes.POINT(x2, y2)
-        user32.ScreenToClient(self.hwnd, ctypes.byref(a))
-        user32.ScreenToClient(self.hwnd, ctypes.byref(b))
-        self.box = (a.x, a.y, b.x, b.y)
 
-    def check(self):
-        if not user32.IsWindow(self.hwnd):
-            raise RuntimeError("The target window is gone. Select the box again.")
+def current_desktop():
+    """0 for the leftmost virtual desktop, 1 for the next one, and so on."""
+    ids = read_value(EXPLORER + r"\VirtualDesktops", "VirtualDesktopIDs")
+    if not ids or len(ids) <= 16:
+        return 0  # only one desktop
+    current = read_value(EXPLORER + r"\VirtualDesktops", "CurrentVirtualDesktop")
+    if not current:  # Windows 10 keeps it per session
+        session = wintypes.DWORD()
+        ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
+        current = read_value(rf"{EXPLORER}\SessionInfo\{session.value}\VirtualDesktops",
+                             "CurrentVirtualDesktop")
+    try:
+        return desktop_index(ids, current)
+    except ValueError:
+        raise RuntimeError("Cannot tell which virtual desktop is showing.")
 
-    def background_click(self):
-        """Send the click to the window without moving the mouse or switching desktop."""
-        self.check()
-        x, y = random_point(self.box)
-        pos = (y & 0xFFFF) << 16 | (x & 0xFFFF)
-        user32.PostMessageW(self.hwnd, WM_MOUSEMOVE, 0, pos)
-        user32.PostMessageW(self.hwnd, WM_LBUTTONDOWN, 1, pos)
+
+def switch_desktop(wanted):
+    """Press Ctrl+Win+Left/Right until the wanted desktop is showing."""
+    steps = wanted - current_desktop()
+    if not steps:
+        return
+    arrow = VK_RIGHT if steps > 0 else VK_LEFT
+    for _ in range(abs(steps)):
+        keys = ((VK_CONTROL, 0), (VK_LWIN, EXTENDED), (arrow, EXTENDED))
+        for key, flags in keys:
+            user32.keybd_event(key, 0, flags, 0)
+        for key, flags in reversed(keys):
+            user32.keybd_event(key, 0, flags | KEYUP, 0)
+        time.sleep(0.35)
+    for _ in range(20):
+        if current_desktop() == wanted:
+            time.sleep(0.3)  # let the animation finish
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Could not switch desktop, so nothing was clicked.")
+
+
+def click_box(box, desktop):
+    """Click a random point of a screen box on the given desktop, then come back."""
+    home = current_desktop()
+    cursor = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(cursor))
+    try:
+        switch_desktop(desktop)
+        x, y = random_point(box)
+        user32.SetCursorPos(x, y)
+        time.sleep(random.uniform(0.05, 0.15))
+        user32.mouse_event(MOUSE_DOWN, 0, 0, 0, 0)
         time.sleep(random.uniform(0.05, 0.12))
-        user32.PostMessageW(self.hwnd, WM_LBUTTONUP, 0, pos)
-        return f"Sent background click at ({x}, {y}). Check that it registered."
-
-    def switch_click(self):
-        """Jump to the window, click for real, then jump back."""
-        self.check()
-        previous = user32.GetForegroundWindow()
-        cursor = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(cursor))
-        try:
-            if user32.IsIconic(self.root):
-                user32.ShowWindow(self.root, SW_RESTORE)
-            focus(self.root)
-            time.sleep(0.6)  # desktop switch animation
-            x, y = random_point(self.box)
-            point = wintypes.POINT(x, y)
-            user32.ClientToScreen(self.hwnd, ctypes.byref(point))
-            under = user32.WindowFromPoint(point)
-            if user32.GetForegroundWindow() != self.root or user32.GetAncestor(under, GA_ROOT) != self.root:
-                raise RuntimeError("Could not bring the target to the front, so nothing was clicked.")
-            user32.SetCursorPos(point.x, point.y)
-            time.sleep(random.uniform(0.05, 0.15))
-            user32.mouse_event(MOUSE_DOWN, 0, 0, 0, 0)
-            time.sleep(random.uniform(0.05, 0.12))
-            user32.mouse_event(MOUSE_UP, 0, 0, 0, 0)
-            time.sleep(0.2)
-            return f"Clicked at screen ({point.x}, {point.y})."
-        finally:
-            user32.SetCursorPos(cursor.x, cursor.y)
-            if previous and previous != self.root:
-                focus(previous)
-
-
-def focus(hwnd):
-    # A tap of Alt lets a background program change the foreground window.
-    user32.keybd_event(VK_MENU, 0, 0, 0)
-    user32.keybd_event(VK_MENU, 0, KEYUP, 0)
-    user32.SetForegroundWindow(hwnd)
-    if user32.GetForegroundWindow() != hwnd:
-        user32.SwitchToThisWindow(hwnd, True)
+        user32.mouse_event(MOUSE_UP, 0, 0, 0, 0)
+        time.sleep(0.2)
+        return f"Clicked at ({x}, {y})."
+    finally:
+        switch_desktop(home)
+        user32.SetCursorPos(cursor.x, cursor.y)
 
 
 def hotkey_thread(events):
@@ -177,29 +155,23 @@ class App:
         self.db_error = ""
 
         root.title("Clicks")
-        root.geometry("460x420")
-        tk.Label(root, text="Go to the desktop with your task, then press Ctrl+Shift+S\n"
-                            "and click the top-left, then the bottom-right corner.").pack(pady=8)
+        root.geometry("460x400")
+        tk.Label(root, text="To select the box: press the button below, then go to your task.\n"
+                            "When the screen dims, click its top-left and bottom-right corners.").pack(pady=8)
+        tk.Button(root, text="Select box (in 5 s)", width=24,
+                  command=lambda: root.after(5000, self.select)).pack(pady=(0, 8))
 
         form = tk.Frame(root)
         form.pack()
         self.keyword = tk.StringVar()
         self.min_delay = tk.StringVar(value="1.0")
         self.max_delay = tk.StringVar(value="3.0")
-        self.idle = tk.StringVar(value="1.0")
         for row, (label, var) in enumerate((
                 ("Notification must contain", self.keyword),
                 ("Shortest delay (seconds)", self.min_delay),
-                ("Longest delay (seconds)", self.max_delay),
-                ("Wait until I'm idle for (seconds)", self.idle))):
+                ("Longest delay (seconds)", self.max_delay))):
             tk.Label(form, text=label, anchor="w").grid(row=row, column=0, sticky="w")
             tk.Entry(form, textvariable=var, width=18).grid(row=row, column=1, padx=6, pady=2)
-
-        self.mode = tk.StringVar(value="switch")
-        tk.Radiobutton(root, text="Switch to the task, click, switch back", variable=self.mode,
-                       value="switch").pack(anchor="w", padx=20)
-        tk.Radiobutton(root, text="Background click, no switching (try Test first)", variable=self.mode,
-                       value="background").pack(anchor="w", padx=20)
 
         buttons = tk.Frame(root)
         buttons.pack(pady=6)
@@ -228,7 +200,7 @@ class App:
             self.log("Stopped.")
             return
         if not self.target:
-            return self.log("Select a box first (Ctrl+Shift+S).")
+            return self.log("Select a box first.")
         if not self.keyword.get().strip():
             return self.log("Type a word that appears in the task notification.")
         try:
@@ -240,30 +212,21 @@ class App:
         self.start_button.config(text="Stop")
         self.log("Watching for notifications.")
 
-    def settings(self):
-        low, high, idle = (float(v.get()) for v in (self.min_delay, self.max_delay, self.idle))
-        return min(low, high), max(low, high), idle, self.mode.get()
-
     def queue_click(self):
         if not self.target:
-            return self.log("Select a box first (Ctrl+Shift+S).")
+            return self.log("Select a box first.")
         try:
-            self.jobs.put((self.target, *self.settings()))
+            low, high = sorted((float(self.min_delay.get()), float(self.max_delay.get())))
         except ValueError:
-            self.log("Delays and idle time must be numbers.")
+            return self.log("Delays must be numbers.")
+        self.jobs.put((self.target, max(low, 0), max(high, 0)))
 
     def worker(self):
         while True:
-            target, low, high, idle, mode = self.jobs.get()
+            (box, desktop), low, high = self.jobs.get()
             try:
                 time.sleep(random.uniform(low, high))
-                if mode == "switch":
-                    while idle_seconds() < idle:
-                        time.sleep(0.2)
-                    result = target.switch_click()
-                else:
-                    result = target.background_click()
-                self.events.put(("log", result))
+                self.events.put(("log", click_box(box, desktop)))
             except Exception as error:  # keep the worker alive and show the reason
                 self.events.put(("log", str(error)))
 
@@ -281,6 +244,11 @@ class App:
         canvas = tk.Canvas(win, bg="black", cursor="crosshair", highlightthickness=0)
         canvas.pack(fill="both", expand=True)
         corners = []
+        # Centre of the main screen, in the overlay's own coordinates.
+        middle = user32.GetSystemMetrics(0) // 2 - left
+        prompt = canvas.create_text(middle, 60 - top, fill="white", font=("Segoe UI", 24, "bold"),
+                                    text="Click the TOP-LEFT corner (Esc cancels)")
+        outline = canvas.create_rectangle(0, 0, 0, 0, outline="red", width=3, state="hidden")
 
         def close():
             win.destroy()
@@ -289,21 +257,30 @@ class App:
         def finish():
             (ax, ay), (bx, by) = corners
             try:
-                self.target = Target(min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
-                self.log(f"Box saved: {abs(bx - ax)} x {abs(by - ay)} pixels. Press Start.")
+                box = (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+                self.target = (box, current_desktop())
+                self.log(f"Box saved: {abs(bx - ax)} x {abs(by - ay)} pixels on desktop "
+                         f"{self.target[1] + 1}. Press Start.")
             except RuntimeError as error:
                 self.log(str(error))
+
+        def move(event):
+            if corners:
+                ax, ay = corners[0]
+                canvas.coords(outline, ax - left, ay - top, event.x, event.y)
 
         def click(event):
             corners.append((event.x_root, event.y_root))
             if len(corners) == 1:
-                x, y = event.x, event.y
-                canvas.create_oval(x - 5, y - 5, x + 5, y + 5, fill="red")
+                canvas.itemconfig(outline, state="normal")
+                canvas.coords(outline, event.x, event.y, event.x, event.y)
+                canvas.itemconfig(prompt, text="Now click the BOTTOM-RIGHT corner")
             else:
                 close()
                 self.root.after(250, finish)  # let the overlay disappear first
 
         canvas.bind("<Button-1>", click)
+        canvas.bind("<Motion>", move)
         win.bind("<Escape>", lambda _: close())
         win.focus_force()
 
