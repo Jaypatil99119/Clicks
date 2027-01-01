@@ -18,6 +18,10 @@ Windows may warn about an unsigned app. Choose **More info**, then **Run anyway*
 4. Press **Test in 5 s**, switch to your other desktop and watch.
 5. Press **Start**. **Ctrl+Shift+P** stops and starts it.
 
+## Reusing a box
+
+After selecting, type a name next to **Saved box** and press **Save**. Pick a name from the list to load it. The last one used loads when the app starts.
+
 ## Good to know
 
 - It clicks the same screen position every time, on the desktop where you selected the box, whatever window is there.

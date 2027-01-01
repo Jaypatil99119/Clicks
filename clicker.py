@@ -1,6 +1,7 @@
 """Clicks: click a random point inside a chosen screen box when a Windows notification arrives."""
 import ctypes
 import html
+import json
 import os
 import queue
 import random
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import ttk
 from ctypes import wintypes
 from pathlib import Path
 
@@ -20,6 +22,7 @@ MOUSE_DOWN, MOUSE_UP = 0x0002, 0x0004
 MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x0002, 0x0004, 0x4000
 VK_CONTROL, VK_LWIN, VK_LEFT, VK_RIGHT = 0x11, 0x5B, 0x25, 0x27
 EXTENDED, KEYUP = 0x0001, 0x0002
+SAVE_PATH = Path(os.environ.get("APPDATA", "")) / "Clicks/boxes.json"
 EXPLORER = r"Software\Microsoft\Windows\CurrentVersion\Explorer"
 
 user32 = None
@@ -63,6 +66,27 @@ def desktop_index(ids, current):
     """Position of the current desktop in Windows' list of 16-byte desktop ids."""
     chunks = [ids[i:i + 16] for i in range(0, len(ids), 16)]
     return chunks.index(current)
+
+
+def load_saved(path):
+    """Return {"boxes": {name: [x1, y1, x2, y2, desktop]}, "last": name}."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        boxes = {str(n): [int(v) for v in b] for n, b in data["boxes"].items() if len(b) == 5}
+        return {"boxes": boxes, "last": str(data.get("last", ""))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"boxes": {}, "last": ""}
+
+
+def write_saved(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def describe(target):
+    (x1, y1, x2, y2), desktop = target
+    return f"top-left ({x1}, {y1}), bottom-right ({x2}, {y2}), desktop {desktop + 1}"
 
 
 def read_value(key, name):
@@ -155,11 +179,21 @@ class App:
         self.db_error = ""
 
         root.title("Clicks")
-        root.geometry("460x400")
+        root.geometry("460x470")
         tk.Label(root, text="To select the box: press the button below, then go to your task.\n"
                             "When the screen dims, click its top-left and bottom-right corners.").pack(pady=8)
         tk.Button(root, text="Select box (in 5 s)", width=24,
                   command=lambda: root.after(5000, self.select)).pack(pady=(0, 8))
+
+        saved = tk.Frame(root)
+        saved.pack(pady=(0, 8))
+        tk.Label(saved, text="Saved box").pack(side="left")
+        self.name = tk.StringVar()
+        self.names = ttk.Combobox(saved, textvariable=self.name, width=18)
+        self.names.pack(side="left", padx=6)
+        self.names.bind("<<ComboboxSelected>>", lambda _: self.load_box())
+        tk.Button(saved, text="Save", command=self.save_box).pack(side="left", padx=2)
+        tk.Button(saved, text="Delete", command=self.delete_box).pack(side="left", padx=2)
 
         form = tk.Frame(root)
         form.pack()
@@ -183,6 +217,12 @@ class App:
         self.log_box = tk.Text(root, height=8, state="disabled")
         self.log_box.pack(fill="both", expand=True, padx=8, pady=8)
 
+        self.saved = load_saved(SAVE_PATH)
+        self.names.config(values=sorted(self.saved["boxes"]))
+        if self.saved["last"] in self.saved["boxes"]:
+            self.name.set(self.saved["last"])
+            self.load_box()
+
         threading.Thread(target=hotkey_thread, args=(self.events,), daemon=True).start()
         threading.Thread(target=self.worker, daemon=True).start()
         self.tick()
@@ -192,6 +232,40 @@ class App:
         self.log_box.insert("end", time.strftime("%H:%M:%S ") + message + "\n")
         self.log_box.see("end")
         self.log_box.config(state="disabled")
+
+    def save_box(self):
+        name = self.name.get().strip()
+        if not self.target:
+            return self.log("Select a box first.")
+        if not name:
+            return self.log("Type a name for the box, then press Save.")
+        box, desktop = self.target
+        self.saved["boxes"][name] = [*box, desktop]
+        self.store(name, f"Saved '{name}': {describe(self.target)}.")
+
+    def load_box(self):
+        name = self.name.get()
+        if name not in self.saved["boxes"]:
+            return
+        *box, desktop = self.saved["boxes"][name]
+        self.target = (tuple(box), desktop)
+        self.store(name, f"Loaded '{name}': {describe(self.target)}.")
+
+    def delete_box(self):
+        name = self.name.get().strip()
+        if self.saved["boxes"].pop(name, None) is None:
+            return self.log("Pick a saved box to delete.")
+        self.name.set("")
+        self.store("", f"Deleted '{name}'.")
+
+    def store(self, last, message):
+        self.saved["last"] = last
+        self.names.config(values=sorted(self.saved["boxes"]))
+        try:
+            write_saved(SAVE_PATH, self.saved)
+        except OSError as error:
+            return self.log(f"Could not write the saved boxes: {error}")
+        self.log(message)
 
     def toggle(self):
         if self.running:
@@ -259,8 +333,9 @@ class App:
             try:
                 box = (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
                 self.target = (box, current_desktop())
-                self.log(f"Box saved: {abs(bx - ax)} x {abs(by - ay)} pixels on desktop "
-                         f"{self.target[1] + 1}. Press Start.")
+                self.name.set("")
+                self.log(f"Box selected: {describe(self.target)}.")
+                self.log("To keep it, type a name next to 'Saved box' and press Save.")
             except RuntimeError as error:
                 self.log(str(error))
 
