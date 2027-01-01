@@ -1,0 +1,22 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller
+      - run: pyinstaller --onefile --windowed --name Clicks clicker.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Clicks-windows
+          path: dist/Clicks.exe
+          if-no-files-found: error
