@@ -34,6 +34,11 @@ Each session:
 
 Your view stays where it is. The mouse jumps away for about a tenth of a second, so a keystroke typed right then can reach the task window.
 
+## Seeing and using the task
+
+- **Live view** opens a small always-on-top picture of the virtual screen. Clicking it clicks the same spot there. It does not forward scrolling, dragging or typing.
+- **Ctrl+Shift+H** moves the task window to your screen, and back again. Automatic clicks are skipped while it is on your screen.
+
 ## Reusing a box
 
 After selecting, type a name next to **Saved box** and press **Save**. Pick a name from the list to load it. The last one used loads when the app starts.

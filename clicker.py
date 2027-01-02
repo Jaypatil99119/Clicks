@@ -40,6 +40,8 @@ def init_win32():
     user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, *[ctypes.c_int] * 4, wintypes.UINT]
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.MonitorFromPoint.restype = wintypes.HANDLE
     user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
 
@@ -197,6 +199,13 @@ def move_window(hwnd, screen):
     user32.ShowWindow(hwnd, 3)  # maximise
 
 
+def window_on_main(hwnd):
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return on_primary((r.left, r.top, r.right, r.bottom),
+                      user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+
+
 def read_value(key, name):
     import winreg
     try:
@@ -297,13 +306,13 @@ def click_box(box, desktop):
 
 def hotkey_thread(events):
     mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
-    for ident, key, name in ((1, "S", "select"), (2, "P", "pause")):
+    for ident, key, name in ((1, "S", "select"), (2, "P", "pause"), (3, "H", "swap")):
         if not user32.RegisterHotKey(None, ident, mods, ord(key)):
             events.put(("log", f"Hotkey Ctrl+Shift+{key} is taken by another program."))
     msg = wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         if msg.message == WM_HOTKEY:
-            events.put(("select" if msg.wParam == 1 else "pause", None))
+            events.put(({1: "select", 2: "pause", 3: "swap"}[msg.wParam], None))
 
 
 class App:
@@ -315,12 +324,13 @@ class App:
         self.overlay = None
         self.preview = None
         self.sent = None
+        self.viewer = None
         self.events = queue.Queue()
         self.jobs = queue.Queue()
         self.db_error = ""
 
         root.title("Clicks")
-        root.geometry("460x580")
+        root.geometry("460x620")
         tk.Label(root, text="To select the box: press the button below, then go to your task.\n"
                             "When the screen dims, click its top-left and bottom-right corners.").pack(pady=8)
         tk.Button(root, text="Select box (in 5 s)", width=24,
@@ -328,6 +338,9 @@ class App:
 
         virtual = tk.LabelFrame(root, text="Virtual screen (no desktop switching)")
         virtual.pack(fill="x", padx=8, pady=(0, 8))
+        tk.Button(virtual, text="Live view (see and click the virtual screen)",
+                  command=self.live_view).pack(side="bottom", fill="x", padx=4, pady=(0, 4))
+        tk.Label(virtual, text="Ctrl+Shift+H moves the window here and back").pack(side="bottom")
         tk.Button(virtual, text="Send window (in 5 s)",
                   command=lambda: root.after(5000, self.send_window)).pack(side="left", padx=4, pady=4)
         tk.Button(virtual, text="Select box on it",
@@ -443,6 +456,9 @@ class App:
             low, high = sorted((float(self.min_delay.get()), float(self.max_delay.get())))
         except ValueError:
             return self.log("Delays must be numbers.")
+        away = not on_primary(self.target[0], user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+        if away and self.sent and user32.IsWindow(self.sent) and window_on_main(self.sent):
+            return self.log("Skipped: the task window is on your screen. Press Ctrl+Shift+H.")
         self.jobs.put((self.target, max(low, 0), max(high, 0)))
 
     def worker(self):
@@ -524,7 +540,62 @@ class App:
         if not self.sent:
             return self.log("Nothing sent yet. Use Win+Shift+Arrow on the window instead.")
         move_window(self.sent, (0, 0))
+        user32.SetForegroundWindow(self.sent)
         self.log("Window brought back.")
+
+    def swap_window(self):
+        screen = second_screen()
+        if not screen:
+            return self.log("No second screen found.")
+        if not self.sent or not user32.IsWindow(self.sent):
+            self.sent = user32.GetForegroundWindow()
+        if not self.sent:
+            return
+        if window_on_main(self.sent):
+            move_window(self.sent, screen)
+            self.log("Window sent to the virtual screen.")
+        else:
+            self.bring_back()
+
+    def live_view(self):
+        if self.viewer:
+            return self.viewer.lift()
+        screen = second_screen()
+        if not screen:
+            return self.log("No second screen found. Install the driver and choose 'Extend'.")
+        main_width, main_height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        shown = fit(screen[2] - screen[0], screen[3] - screen[1],
+                    main_width * 2 // 5, main_height * 2 // 5)
+        self.viewer = win = tk.Toplevel(self.root)
+        win.title("Live view - click to interact")
+        win.geometry(f"+{main_width - shown[0] - 20}+{main_height - shown[1] - 100}")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        canvas = tk.Canvas(win, width=shown[0], height=shown[1], highlightthickness=0)
+        canvas.pack()
+        picture = canvas.create_image(0, 0, anchor="nw")
+
+        def close():
+            win.destroy()
+            self.viewer = None
+
+        def refresh():
+            if self.viewer is not win:
+                return
+            current = second_screen()
+            if current != screen:
+                return close()
+            canvas.picture = tk.PhotoImage(data=capture(screen, shown), format="PPM")
+            canvas.itemconfig(picture, image=canvas.picture)
+            win.after(500, refresh)
+
+        def click(event):
+            x, y = to_screen(event.x, event.y, shown, screen)
+            self.jobs.put((((x, y, x, y), 0), 0, 0))  # exactly there, no delay
+
+        canvas.bind("<ButtonRelease-1>", click)
+        win.protocol("WM_DELETE_WINDOW", close)
+        refresh()
 
     def select_virtual(self):
         if self.preview:
@@ -590,6 +661,8 @@ class App:
                 self.log(data)
             elif kind == "select":
                 self.select()
+            elif kind == "swap":
+                self.swap_window()
             elif kind == "pause" and (self.running or self.target):
                 self.toggle()
         if self.running:
